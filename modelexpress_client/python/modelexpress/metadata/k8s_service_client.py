@@ -301,7 +301,11 @@ class MxK8sServiceClient(MxClientBase):
 
     # -- helpers -------------------------------------------------------------
 
-    def _resolve_endpoint(self) -> str:
+    def artifact_endpoint(self) -> str:
+        """Node-shared caches are published by the first local rank."""
+        return self._resolve_endpoint(rank=0)
+
+    def _resolve_endpoint(self, rank: int | None = None) -> str:
         """Substitute ``{rank}`` into the pattern; auto-append port if absent.
 
         If the pattern resolves to a string containing ``:`` (explicit
@@ -311,11 +315,12 @@ class MxK8sServiceClient(MxClientBase):
         ports) works without any explicit port encoding in the pattern.
         Independent model sessions add their port offset in either case.
         """
-        resolved = self._service_pattern.format(rank=self._worker_rank)
+        rank = self._worker_rank if rank is None else rank
+        resolved = self._service_pattern.format(rank=rank)
         if ":" in resolved:
             if not self._port_offset:
                 return resolved
             host, port = resolved.rsplit(":", 1)
             return f"{host}:{int(port) + self._port_offset}"
         base_port = envs.MX_WORKER_GRPC_PORT + self._port_offset
-        return f"{resolved}:{base_port + self._worker_rank}"
+        return f"{resolved}:{base_port + rank}"

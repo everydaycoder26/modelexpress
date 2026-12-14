@@ -685,7 +685,7 @@ def test_unsupported_backend_skips_install_and_publish(monkeypatch, caplog):
     nixl_check.assert_not_called()
     mooncake_check.assert_not_called()
     assert scheduled_publishers == {}
-    assert caplog.text.count("supported values are nixl and mooncake") == 2
+    assert caplog.text.count("supported values are nixl, hixl and mooncake") == 2
 
 
 def test_unavailable_mooncake_backend_skips_install_and_publish(

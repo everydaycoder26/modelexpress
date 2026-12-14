@@ -32,7 +32,9 @@ or `pip install nixl-cu13` separately, matching your host CUDA toolkit.
 For Ascend workers, set `MX_NPU_TRANSFER_BACKEND=hixl` to use CANN's Python
 `hixl` bindings with `vllm serve --load-format modelexpress`. The default
 `nixl` path requires a plugin that can register and read NPU HBM.
-See the [Ascend deployment notes](../../docs/DEPLOYMENT.md#ascend-npu-workers).
+For [Ascend compilation cache reuse](../../docs/DEPLOYMENT.md#ascend-compilation-caches-over-hixl),
+set `MX_ARTIFACT_TRANSFER=1` and `MX_ARTIFACT_BACKEND=hixl` on both HIXL
+workers. Use matching absolute cache paths and trusted peers.
 
 The collective refit path in `modelexpress_rl.collective` needs NCCL M2N,
 which ships separately from `nccl4py` as the `nccl-extensions` distribution
@@ -54,7 +56,7 @@ image ships 2.30.5 and needs the newer library preloaded.
 - Python >= 3.11
 - protobuf >= 5.27.2 and < 7
 - Compatible accelerators and an RDMA-capable transport for device-to-device loading.
-  The experimental Ascend inference path targets 910C with vLLM-Ascend.
+  The experimental Ascend inference path targets 910C and 950DT with vLLM-Ascend.
 - [NIXL](https://github.com/ai-dynamo/nixl) for NIXL transfers or CANN HIXL for Ascend
 - [NCCL M2N](https://pypi.org/project/nccl-extensions/) (`nccl-extensions`, collective refit only)
 - A running [ModelExpress server](https://github.com/ai-dynamo/modelexpress/tree/main/modelexpress_server) for centralized metadata, or the `k8s-service` backend for peer discovery

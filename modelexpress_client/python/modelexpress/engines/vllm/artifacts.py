@@ -51,7 +51,7 @@ _CACHE_SCAN_DEPTH = 4
 
 def install_vllm_cache_artifacts(ctx: LoadContext) -> None:
     """Best-effort install of compatible vLLM cache artifacts before load."""
-    if _is_ascend_worker(ctx):
+    if _is_ascend_worker(ctx) and not _ascend_hixl_enabled():
         if _artifact_transfer_enabled():
             logger.warning("Skipping vLLM cache artifact transfer on Ascend NPU")
         return
@@ -81,6 +81,8 @@ def install_vllm_cache_artifacts(ctx: LoadContext) -> None:
         ),
         log=logger,
     )
+    if _is_ascend_worker(ctx):
+        ctx.artifact_plan = transfers
     if device_id is None:
         return
     for transfer, identity in transfers:
@@ -239,11 +241,14 @@ def _warn_if_compile_cache_unused(ctx: LoadContext) -> None:
 
 def schedule_vllm_cache_artifact_publish(ctx: LoadContext) -> None:
     """Schedule publication of local vLLM artifacts after server readiness."""
-    if _is_ascend_worker(ctx):
+    if _is_ascend_worker(ctx) and (
+        not _ascend_hixl_enabled() or ctx.local_rank != 0 or not ctx.serve_p2p_source
+    ):
         return
+    plan = ctx.artifact_plan if _is_ascend_worker(ctx) else None
     _artifact_lifecycle.schedule_artifact_publish(
         ctx,
-        lambda: _vllm_artifact_transfers(ctx),
+        lambda: plan if plan is not None else _vllm_artifact_transfers(ctx),
         engine_label="vLLM",
         ready_fn_factory=lambda roots: _vllm_artifact_ready_fn(roots, ctx=ctx),
         artifact_publish_fn=lambda transfer, identity: (
@@ -305,12 +310,25 @@ def _is_ascend_worker(ctx: LoadContext) -> bool:
     return getattr(getattr(ctx, "accelerator_backend", None), "name", None) == "npu"
 
 
+def _ascend_hixl_enabled() -> bool:
+    return (
+        envs.MX_ARTIFACT_BACKEND.strip().lower() == "hixl"
+        and envs.MX_NPU_TRANSFER_BACKEND == "hixl"
+    )
+
+
 def _vllm_artifact_transfers(
     ctx: LoadContext,
 ) -> list[tuple[ArtifactTransfer, p2p_pb2.SourceIdentity]]:
     bundle_root = _bundle_root(ctx)
     torch_compile_cache_root = _torch_compile_cache_root()
     triton_cache_root = _triton_cache_root()
+    if _is_ascend_worker(ctx):
+        from .ascend_artifacts import ascend_artifact_transfers
+
+        return ascend_artifact_transfers(
+            ctx, bundle_root, torch_compile_cache_root, triton_cache_root
+        )
     deep_gemm_cache_root = _deep_gemm_cache_root()
     tilelang_cache_root = _tilelang_cache_root()
     cute_dsl_cache_root = _cute_dsl_cache_root()

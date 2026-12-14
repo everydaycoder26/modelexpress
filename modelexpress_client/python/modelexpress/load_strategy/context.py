@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
     from ..adapter import EngineAdapter
     from ..hixl_transfer import HixlTransferManager
+    from ..metadata.artifact_transfer import ArtifactTransfer
     from ..nixl_transfer import NixlTransferManager
     from ..vmm import VmmArena
 
@@ -130,6 +131,9 @@ class LoadContext:
     desired_version_uid: str | None = None
     # Optional engine-level gate checked before weight metadata is advertised.
     source_ready_fn: Callable[[], bool] | None = None
+    # Some engines mutate compile settings while loading weights. Publish
+    # using the same pre-initialization identities that peers look up.
+    artifact_plan: list[tuple[ArtifactTransfer, p2p_pb2.SourceIdentity]] | None = None
     # Optional engine gate checked before artifact cache settling.
     artifact_ready_fn: Callable[[], bool] | None = None
     nixl_manager: NixlTransferManager | HixlTransferManager | None = None

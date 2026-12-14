@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""NIXL implementation of the artifact transport interface."""
+"""Worker-to-worker artifact transports using registered host memory."""
 
 from __future__ import annotations
 
@@ -29,6 +29,9 @@ from .artifact_transport import (
     PublicationHandle,
     StagedArtifact,
 )
+from .hixl_host import HixlHostPool
+from .k8s_service_client import MxK8sServiceClient
+from .source_id import compute_mx_source_id
 from .publish import _get_worker_server
 
 if TYPE_CHECKING:
@@ -37,8 +40,8 @@ if TYPE_CHECKING:
 
 
 @dataclass
-class NixlPublicationHandle(PublicationHandle):
-    """Handle for live NIXL artifact publication resources."""
+class WorkerPublicationHandle(PublicationHandle):
+    """Handle for live P2P artifact publication resources."""
 
     source: PublishedArtifactSource
     transport: str = "nixl"
@@ -51,11 +54,14 @@ class NixlPublicationHandle(PublicationHandle):
         self.source.stop()
 
 
-class NixlArtifactTransport(ArtifactTransport):
-    """Fetch and publish artifacts through ModelExpress/NIXL workers."""
+NixlPublicationHandle = WorkerPublicationHandle
 
-    name = "nixl"
-    # NIXL always exposes the local artifact after startup, independently of
+
+class WorkerArtifactTransport(ArtifactTransport):
+    """Share discovery, manifest and lease handling between P2P transports."""
+
+    name: str
+    # A P2P source exposes the local artifact after startup, independently of
     # whether this worker fetched a remote copy or rebuilt it locally.
     publish_requires_install_state = False
     # Retry transient registration and source-publication failures while the
@@ -63,17 +69,17 @@ class NixlArtifactTransport(ArtifactTransport):
     retry_publish_on_failure = True
 
     def state_after_cache_miss(self) -> ArtifactInstallState:
-        """Suppress duplicate remote discovery after a NIXL cache miss."""
+        """Suppress duplicate remote discovery after a cache miss."""
         return ArtifactInstallState(ArtifactInstallStatus.ATTEMPTED)
 
     def resolve_install_state(
         self, state: ArtifactInstallState
     ) -> ArtifactInstallDisposition:
-        """Any existing NIXL marker suppresses another fetch in this pod."""
+        """Any existing install marker suppresses another fetch in this pod."""
         return ArtifactInstallDisposition.SKIP
 
     def should_publish(self, state: ArtifactInstallState | None) -> bool:
-        """A live NIXL source is published after either a hit or a miss."""
+        """A live source is published after either a hit or a miss."""
         return True
 
     def check_publishable(self) -> None:
@@ -85,19 +91,29 @@ class NixlArtifactTransport(ArtifactTransport):
         self,
         *,
         mx_client: Any | None = None,
-        nixl_manager: NixlTransferManager | None = None,
+        nixl_manager: NixlTransferManager | HixlHostPool | None = None,
         worker_id: str = "",
         worker_rank: int = 0,
         device_id: int = 0,
         worker_grpc_server: WorkerGrpcServer | None = None,
     ) -> None:
-        """Bind NIXL-specific runtime dependencies to this adapter."""
+        """Bind worker resources to this adapter."""
         self._mx_client = mx_client
         self._nixl_manager = nixl_manager
         self._worker_id = worker_id
         self._worker_rank = worker_rank
         self._device_id = device_id
         self._worker_grpc_server = worker_grpc_server
+
+    def _source(self, identity, context):
+        source = discover_artifact_source(
+            self._mx_client,
+            identity,
+            worker_rank=None,
+            node_rank=context.node_rank,
+            accelerator=context.accelerator,
+        )
+        return source.worker_grpc_endpoint, source.mx_source_id, source.artifact_id
 
     def fetch(
         self,
@@ -107,20 +123,14 @@ class NixlArtifactTransport(ArtifactTransport):
     ) -> StagedArtifact:
         if self._mx_client is None or self._nixl_manager is None:
             raise ArtifactTransportUnavailable(
-                "NIXL artifact fetch requires ModelExpress client and NIXL manager"
+                f"{self.name.upper()} artifact fetch requires a client and transfer manager"
             )
         try:
-            source = discover_artifact_source(
-                self._mx_client,
-                identity,
-                worker_rank=None,
-                node_rank=context.node_rank,
-                accelerator=context.accelerator,
-            )
+            endpoint, source_id, artifact_id = self._source(identity, context)
             header = transfer_artifact_from_worker(
-                source.worker_grpc_endpoint,
-                source.mx_source_id,
-                source.artifact_id,
+                endpoint,
+                source_id,
+                artifact_id,
                 self._nixl_manager,
                 target_file_paths=artifact.target_file_paths(),
             )
@@ -128,7 +138,7 @@ class NixlArtifactTransport(ArtifactTransport):
             raise ArtifactCacheMiss(str(exc)) from exc
         except Exception as exc:
             raise ArtifactTransportUnavailable(
-                f"NIXL artifact fetch failed for {artifact.name}: {exc}"
+                f"{self.name.upper()} artifact fetch failed for {artifact.name}: {exc}"
             ) from exc
         return StagedArtifact(header=header, transport=self.name)
 
@@ -141,14 +151,14 @@ class NixlArtifactTransport(ArtifactTransport):
     ) -> PublicationHandle:
         if self._mx_client is None or self._nixl_manager is None:
             raise ArtifactTransportUnavailable(
-                "NIXL artifact publish requires ModelExpress client and NIXL manager"
+                f"{self.name.upper()} artifact publish requires a client and transfer manager"
             )
         worker_grpc_server = self._worker_grpc_server or _get_worker_server(
             self._device_id
         )
         if worker_grpc_server is None:
             raise ArtifactTransportUnavailable(
-                "NIXL artifact publish requires a worker gRPC server"
+                f"{self.name.upper()} artifact publish requires a worker gRPC server"
             )
         try:
             source = publish_artifact_source(
@@ -165,6 +175,31 @@ class NixlArtifactTransport(ArtifactTransport):
             )
         except Exception as exc:
             raise ArtifactTransportUnavailable(
-                f"NIXL artifact publish failed for {artifact.name}: {exc}"
+                f"{self.name.upper()} artifact publish failed for {artifact.name}: {exc}"
             ) from exc
-        return NixlPublicationHandle(source)
+        return WorkerPublicationHandle(source, transport=self.name)
+
+
+class NixlArtifactTransport(WorkerArtifactTransport):
+    name = "nixl"
+
+
+class HixlArtifactTransport(WorkerArtifactTransport):
+    name = "hixl"
+
+    def _source(self, identity, context):
+        if isinstance(self._mx_client, MxK8sServiceClient):
+            # Pin all manifest and chunk RPCs to one channel. The worker
+            # selects its sole sealed manifest for the compatibility ID.
+            self.check_publishable()
+            policy = resolve_policy(timeout=0)
+            if policy and policy.required:
+                raise ArtifactCacheMiss(
+                    "Cannot verify a Service peer's transfer domain"
+                )
+            return (
+                self._mx_client.artifact_endpoint(),
+                compute_mx_source_id(identity),
+                "",
+            )
+        return super()._source(identity, context)

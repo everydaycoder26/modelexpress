@@ -44,9 +44,10 @@ from .artifact_transport import (
     PublicationHandle,
 )
 from .mooncake_artifact_transport import MooncakeArtifactTransport
-from .nixl_artifact_transport import NixlArtifactTransport
+from .nixl_artifact_transport import HixlArtifactTransport, NixlArtifactTransport
+from .hixl_host import HixlHostPool
 from .publisher import PublisherThread
-from .publish import _get_worker_server, _is_p2p_metadata_enabled
+from .publish import _get_worker_host, _get_worker_server, _is_p2p_metadata_enabled
 from .source_id import compute_mx_source_id
 
 logger = logging.getLogger("modelexpress.metadata.artifact_lifecycle")
@@ -719,6 +720,28 @@ def _create_artifact_transport(
     worker_grpc_server=None,
 ) -> ArtifactTransport | None:
     """Select exactly one supported transport and validate its prerequisites."""
+    if backend == "hixl":
+        if (
+            engine_label != "vLLM"
+            or ctx.accelerator_backend.name != "npu"
+            or envs.MX_NPU_TRANSFER_BACKEND != "hixl"
+            or not _p2p_metadata_enabled_for_artifacts(ctx, engine_label, log)
+            or not _metadata_publication_configured(ctx)
+        ):
+            return None
+        try:
+            host = _get_worker_host()
+        except (OSError, RuntimeError) as exc:
+            log.warning("HIXL cache endpoint unavailable: %s", exc)
+            return None
+        return HixlArtifactTransport(
+            mx_client=ctx.mx_client,
+            nixl_manager=HixlHostPool(ctx.device_id, host),
+            worker_id=ctx.worker_id,
+            worker_rank=ctx.worker_rank,
+            device_id=ctx.device_id,
+            worker_grpc_server=worker_grpc_server,
+        )
     if backend == "mooncake":
         if not MooncakeArtifactTransport.is_available():
             log.warning(
@@ -740,7 +763,7 @@ def _create_artifact_transport(
             worker_grpc_server=worker_grpc_server,
         )
     log.warning(
-        "Unsupported MX_ARTIFACT_BACKEND=%r; supported values are nixl and "
+        "Unsupported MX_ARTIFACT_BACKEND=%r; supported values are nixl, hixl and "
         "mooncake; skipping %s artifacts",
         backend,
         engine_label,

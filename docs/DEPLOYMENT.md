@@ -758,8 +758,8 @@ ModelExpress supports GPU-to-GPU model weight transfers between supported infere
 
 ### Ascend NPU workers
 
-The experimental Ascend path targets vLLM-Ascend inference weight loading on
-910C. Start with a working Linux vLLM-Ascend image and its matched CANN and
+The experimental Ascend path supports vLLM-Ascend inference weight loading on
+910C and 950DT. Start with a working Linux vLLM-Ascend image and its matched CANN and
 TorchNPU runtime. Use the same image and checkpoint revision on both workers. Install
 the client from `modelexpress_client/python` with `pip install .`. CUDA
 workers that use pool registration or InstantTensor should install `.[cuda]`.
@@ -812,7 +812,55 @@ Each worker uses `MX_METADATA_PORT + device_id` for HIXL and
 to each process. Use distinct fixed ports for replicas on the same host.
 Restrict access to trusted peers because the registered allocator segments
 can contain more than the published weight ranges. Loopback addresses are
-for same-host tests only. Cross-node HIXL operation remains unverified.
+for same-host tests only. Cross-node weight transfer has been tested on 950DT.
+The HIXL cache tests below cover single-node 950DT deployments.
+
+#### Ascend compilation caches over HIXL
+
+Use these settings on both vLLM-Ascend workers with the HIXL weight
+configuration above. Omit `--enforce-eager` to enable compilation.
+
+```bash
+export MX_NPU_TRANSFER_BACKEND=hixl
+export MX_ARTIFACT_TRANSFER=1
+export MX_ARTIFACT_BACKEND=hixl
+export VLLM_CACHE_ROOT=/var/cache/mx/vllm
+export TRITON_CACHE_DIR=/var/cache/mx/triton
+```
+
+Use separate filesystems with identical absolute paths inside each replica.
+All local TP ranks must share the cache and temporary directories. Dedicate
+the roots to a single model revision and compilation configuration. Pin local
+checkpoints with `MX_MODEL_REVISION` and distinguish custom compiler settings
+with `MX_ARTIFACT_COMPILE_CONFIG_DIGEST`. Only allow trusted publishers and
+peers. Compiler artifacts can contain executable code.
+
+Use the same CANN image and compiler settings on both sides. Set each
+worker's `MX_ARTIFACT_READY_URL` to its own health endpoint when using
+a non-default port. Start the source first, wait for `artifact publish complete`
+for each desired cache, then start the target with empty cache directories.
+Look for `HIXL artifact READ complete`, `artifact install complete` and finally
+a compiler hit such as `Loaded npugraph_ex compilation cache` on each rank.
+Installing a bundle alone does not prove a compiler hit. On some MoE models,
+a worker may load an AOT artifact and still compile subgraphs because vLLM
+selects a different code hash. Keep the new cache entries and let that worker
+republish them. Never rename hash directories to force a hit.
+
+This path transfers vLLM's `torch_compile_cache` (including file-backed
+npugraph_ex artifacts) and the Triton cache when triton-ascend is present.
+It excludes live ACLGraph state, standalone TorchAir/GE directories and
+CUDA-only caches. Local entries take precedence. A miss, incompatible
+fingerprint or transport failure permits local compilation.
+
+The source must remain online. Allow direct IPv4 access to worker gRPC
+and dynamic HIXL ports on `MX_WORKER_HOST`. CANN must support
+`acl.rt.malloc_host` and HIXL host-to-host READ. Each active artifact uses
+up to four registered host slots of at most 64 MiB each. Reduce
+`MX_ARTIFACT_TRANSFER_CHUNK_SIZE` (bytes) to use less host memory.
+For `k8s-service`, use a single-node TP group per replica and a reachable
+rank-0 endpoint. Required topology policies disable direct Service lookup
+because peer topology cannot be verified. Central discovery requires P2P
+metadata and a running worker gRPC server.
 
 #### NIXL plugin
 
@@ -996,7 +1044,7 @@ Plugins execute inside the worker without sandboxing. Deploy trusted artifacts a
 | `MX_DRAFT_PORT_OFFSET` | `10000` | SGLang NIXL draft port offset. Draft `i` adds `(i + 1) * offset` to the usual metadata and worker gRPC ports. Expose non-overlapping port ranges within 1–65535 and use the same offset on peers. Ignored by TransferEngine. |
 | `MX_WORKER_HOST` | (auto-detect) | Override worker IP/hostname for P2P endpoints |
 | `MX_ARTIFACT_TRANSFER` | `0` | Opt in to cache artifact transfer. The vLLM loader uses it for torch compile, Triton, DeepGEMM, TileLang, CuTe DSL, and FlashInfer JIT caches, including persistent autotune files when supported by vLLM. The SGLang NIXL loader uses the same artifact lifecycle for compatible torch compile, Triton, TVM-FFI, DeepGEMM, TileLang, CuTe DSL, and FlashInfer caches. |
-| `MX_ARTIFACT_BACKEND` | `nixl` | Select exactly one artifact backend: `nixl` or `mooncake`. There is no fallback. |
+| `MX_ARTIFACT_BACKEND` | `nixl` | Select `nixl`, `mooncake` or [HIXL for vLLM-Ascend](#ascend-compilation-caches-over-hixl). Only one transport is used. |
 | `MX_ARTIFACT_TRANSFER_CHUNK_SIZE` | `67108864` | Artifact transfer chunk size in bytes. Default is 64 MiB; maximum is 4 GiB. Larger values reduce manifest/RPC overhead but increase registered DRAM buffer memory, approximately `chunk_size * max_inflight_chunks` per source and target worker. |
 | `MX_ARTIFACT_BUNDLE_ROOT` | `$TMPDIR/modelexpress-artifacts` | Staging root for tarred cache artifact bundles. |
 | `MX_ARTIFACT_MOONCAKE_NAMESPACE` | `modelexpress/artifacts` | Key prefix used by the Mooncake artifact backend. |
@@ -1314,7 +1362,7 @@ P2P metadata exchange is enabled by default. Source workers expose their own per
 RL generator peer leases and in-place update safety are described in the [RL refit architecture](rl/ARCHITECTURE.md#generator-peer-lease-behavior).
 
 - **Central-coordinator backends (`redis`, `kubernetes`):** the source publishes only a lightweight pointer (its `worker_grpc_endpoint` and NIXL listen address) to the central server, and targets use that pointer to connect directly to the source for the MB-scale data. Set `MX_P2P_METADATA=0` to publish full tensor metadata (NIXL blobs + tensor descriptors) to the central server instead. Targets auto-detect which mode a source is using based on whether `worker_grpc_endpoint` is populated in the server's metadata; no configuration is needed on the target side.
-- **`k8s-service` backend:** auto-enabled for tensor metadata. The backend declares itself decentralized (via a class attribute `REQUIRES_P2P_METADATA = True`), so the client forces the P2P tensor path regardless of the env var. Deployers don't need to set `MX_P2P_METADATA` themselves. If the env var is explicitly set to `0` alongside this backend, the client logs a warning that the setting is ignored but otherwise proceeds correctly. File-backed artifact transfer currently requires a central-coordinator backend (`redis` or `kubernetes`) because `k8s-service` does not yet publish `artifact_source` discovery metadata.
+- **`k8s-service` backend:** auto-enabled for tensor metadata. The backend declares itself decentralized (via a class attribute `REQUIRES_P2P_METADATA = True`), so the client forces the P2P tensor path regardless of the env var. Deployers don't need to set `MX_P2P_METADATA` themselves. If the env var is explicitly set to `0` alongside this backend, the client logs a warning that the setting is ignored but otherwise proceeds correctly. HIXL cache transfers request a manifest directly from rank 0. NIXL cache discovery requires a central coordinator.
 
 Set `MX_METADATA_PORT` and `MX_WORKER_GRPC_PORT` to fixed ports when running in K8s (port 0 picks an ephemeral port). Set `MX_WORKER_HOST` if the pod IP auto-detection doesn't produce a routable address.
 

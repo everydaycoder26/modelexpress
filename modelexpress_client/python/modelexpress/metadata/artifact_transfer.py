@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""NIXL transfer helpers for sealed file-backed artifacts."""
+"""P2P transfer helpers for sealed file-backed artifacts."""
 
 from __future__ import annotations
 
@@ -38,6 +38,7 @@ from .artifact_manifest import (
     artifact_manifest_id,
     build_artifact_manifest,
 )
+from .hixl_host import HixlHostPool
 from .payload import accelerators_compatible
 from .publisher import PublisherThread
 from .publish import _get_worker_host, _publish_metadata_to_server
@@ -120,7 +121,7 @@ class PublishedArtifactSource:
     endpoint: ArtifactSourceEndpoint
     grpc_server: WorkerGrpcServer
     heartbeat: PublisherThread
-    artifact_chunk_manager: "NixlArtifactChunkManager"
+    artifact_chunk_manager: "ArtifactChunkManager"
 
     def stop(self) -> None:
         self.heartbeat.stop()
@@ -474,7 +475,7 @@ def publish_artifact_source(
     transfer: ArtifactTransfer,
     bundle: ArtifactBundle,
     identity: p2p_pb2.SourceIdentity,
-    nixl_manager: NixlTransferManager,
+    nixl_manager: NixlTransferManager | HixlHostPool,
     worker_id: str,
     *,
     worker_grpc_server: WorkerGrpcServer,
@@ -503,7 +504,10 @@ def publish_artifact_source(
         raise LookupError("required artifact publish topology is unknown")
     topology = local_topology()
     worker_host = host or _get_worker_host()
-    metadata_endpoint = _nixl_metadata_endpoint(worker_host, nixl_manager)
+    is_hixl = isinstance(nixl_manager, HixlHostPool)
+    metadata_endpoint = (
+        "" if is_hixl else _nixl_metadata_endpoint(worker_host, nixl_manager)
+    )
     if worker_grpc_server.port is None:
         raise RuntimeError("worker gRPC server must be started before artifact publish")
     worker_grpc_endpoint = f"{worker_host}:{worker_grpc_server.port}"
@@ -517,12 +521,18 @@ def publish_artifact_source(
         topology=topology,
     )
     if policy is not None and policy.required and not in_domain(worker, policy):
-        raise LookupError("required artifact publish topology changed during resolution")
-    artifact_chunk_manager = NixlArtifactChunkManager(
+        raise LookupError(
+            "required artifact publish topology changed during resolution"
+        )
+    manager_type = HixlArtifactChunkManager if is_hixl else NixlArtifactChunkManager
+    artifact_chunk_manager = manager_type(
         nixl_manager,
         max_buffers=max_inflight_chunks,
     )
     try:
+        if is_hixl:
+            artifact_chunk_manager.allocate_host_buffers(bundle.manifest)
+            worker.metadata_endpoint = nixl_manager.endpoint
         mx_source_id = _publish_metadata_to_server(
             mx_client=mx_client,
             identity=identity,
@@ -549,10 +559,11 @@ def publish_artifact_source(
         mx_source_id=mx_source_id,
         worker_id=worker_id,
         worker_rank=worker_rank,
-        nixl_manager=nixl_manager,
+        nixl_manager=None if is_hixl else nixl_manager,
     )
     try:
-        nixl_manager.refresh_agent_metadata()
+        if not is_hixl:
+            nixl_manager.refresh_agent_metadata()
         heartbeat.start()
     except Exception:
         worker_grpc_server.unregister_artifact_source(mx_source_id, bundle.artifact_id)
@@ -676,19 +687,21 @@ def _cache_artifact_transfer(
     )
 
 
-class NixlArtifactChunkManager:
-    """Source-side lease manager for artifact chunks staged in NIXL DRAM."""
+class ArtifactChunkManager:
+    """Source-side leases over registered host buffers."""
 
     def __init__(
         self,
-        nixl_manager: NixlTransferManager,
+        nixl_manager: NixlTransferManager | HixlHostPool,
         max_buffers: int = _DEFAULT_MAX_INFLIGHT_CHUNKS,
         lease_ttl_seconds: float = _DEFAULT_LEASE_TTL_SECONDS,
     ):
         if max_buffers <= 0:
             raise ValueError("artifact chunk manager max_buffers must be positive")
         if lease_ttl_seconds <= 0:
-            raise ValueError("artifact chunk manager lease_ttl_seconds must be positive")
+            raise ValueError(
+                "artifact chunk manager lease_ttl_seconds must be positive"
+            )
         self._nixl_manager = nixl_manager
         self._max_buffers = max_buffers
         self._lease_ttl_seconds = lease_ttl_seconds
@@ -716,7 +729,10 @@ class NixlArtifactChunkManager:
                 f"manifest chunk_size {manifest.chunk_size}"
             )
 
-        slot_index = self._reserve_slot(int(manifest.chunk_size))
+        is_hixl = isinstance(self._nixl_manager, HixlHostPool)
+        slot_index = self._reserve_slot(
+            int(chunk.length if is_hixl else manifest.chunk_size)
+        )
         slot = self._slots[slot_index]
         view = slot.buffer.narrow(0, 0, int(chunk.length))
         try:
@@ -744,6 +760,8 @@ class NixlArtifactChunkManager:
             length=chunk.length,
             device_id=0,
         )
+        if is_hixl:
+            return lease_id, descriptor, self._nixl_manager.endpoint.encode("ascii")
         return lease_id, descriptor, self._nixl_manager.nixl_metadata
 
     def release(self, lease_id: str) -> tuple[str, p2p_pb2.ArtifactManifestChunk]:
@@ -759,6 +777,9 @@ class NixlArtifactChunkManager:
             self._slots = []
             self._free_slots = []
             self._leases = {}
+        if isinstance(self._nixl_manager, HixlHostPool):
+            self._nixl_manager.close()
+            return
         for slot in slots:
             if slot.registered is None:
                 continue
@@ -779,6 +800,8 @@ class NixlArtifactChunkManager:
                     f"size {self._slots[0].buffer.numel()}"
                 )
             if not self._slots:
+                if isinstance(self._nixl_manager, HixlHostPool):
+                    raise RuntimeError("HIXL artifact pool unavailable")
                 for slot_index in range(self._max_buffers):
                     buffer = torch.empty(buffer_size, dtype=torch.uint8, device="cpu")
                     registered = self._nixl_manager.register_dram_buffer(buffer)
@@ -812,16 +835,42 @@ class NixlArtifactChunkManager:
             )
 
 
+class NixlArtifactChunkManager(ArtifactChunkManager):
+    """Register DRAM slots lazily on the first request."""
+
+
+class HixlArtifactChunkManager(ArtifactChunkManager):
+    """Pre-register all CANN slots before a remote peer connects."""
+
+    def allocate_host_buffers(self, manifest: p2p_pb2.ArtifactManifest) -> None:
+        pool = self._nixl_manager
+        if not isinstance(pool, HixlHostPool):
+            raise TypeError("Expected HIXL host buffers")
+        size = max(chunk.length for chunk in manifest.chunks)
+        buffers = pool.allocate(size, min(self._max_buffers, len(manifest.chunks)))
+        self._slots = [_ArtifactBufferSlot(buf, None) for buf in buffers]
+        self._free_slots = list(range(len(buffers)))
+
+    def prepare(self, manifest, artifact_id, chunk):
+        # A torch.frombuffer view cannot keep an ACL allocation alive.
+        with self._nixl_manager.lock:
+            return super().prepare(manifest, artifact_id, chunk)
+
+    def close(self) -> None:
+        with self._nixl_manager.lock:
+            super().close()
+
+
 def transfer_artifact_from_worker(
     endpoint: str,
     mx_source_id: str,
     artifact_id: str,
-    nixl_manager: NixlTransferManager,
+    nixl_manager: NixlTransferManager | HixlHostPool,
     timeout: float = 120.0,
     max_inflight_chunks: int = _DEFAULT_MAX_INFLIGHT_CHUNKS,
     target_file_paths: list[str | Path] | None = None,
 ) -> p2p_pb2.GetArtifactManifestHeaderResponse:
-    """Transfer all files in an artifact from one source worker via NIXL."""
+    """Transfer all files in an artifact from one source worker via registered host buffers."""
     start = time.perf_counter()
     if max_inflight_chunks <= 0:
         raise ValueError("max_inflight_chunks must be positive")
@@ -834,6 +883,8 @@ def transfer_artifact_from_worker(
             artifact_id=artifact_id,
             channel=channel,
         )
+        if header.mx_source_id != mx_source_id:
+            raise RuntimeError("artifact source id mismatch")
         chunks = _fetch_all_chunks(
             endpoint,
             mx_source_id,
@@ -877,7 +928,19 @@ def transfer_artifact_from_worker(
                     channel=channel,
                 )
                 try:
-                    if not remote_agent_name:
+                    for expected, response in zip(batch, prepared):
+                        if (
+                            response.chunk != expected
+                            or response.source.length != expected.length
+                            or response.mx_source_id != mx_source_id
+                            or response.artifact_id != header.artifact_id
+                        ):
+                            raise ValueError(
+                                "Prepared artifact chunk does not match manifest"
+                            )
+                    if not remote_agent_name and not isinstance(
+                        nixl_manager, HixlHostPool
+                    ):
                         remote_agent_name = nixl_manager.add_remote_agent(
                             prepared[-1].source_metadata
                         )
@@ -920,13 +983,20 @@ def transfer_artifact_from_worker(
 
 
 def _transfer_prepared_batch(
-    nixl_manager: NixlTransferManager,
+    nixl_manager: NixlTransferManager | HixlHostPool,
     remote_agent_name: str,
     files,
     prepared: list[p2p_pb2.PrepareArtifactChunkResponse],
     target_slots: list[_TargetBufferSlot],
     timeout: float,
 ) -> None:
+    if isinstance(nixl_manager, HixlHostPool):
+        nixl_manager.read(prepared, target_slots, timeout)
+        for response, slot in zip(prepared, target_slots):
+            _verify_and_write_chunk(
+                files, response.chunk, slot.buffer[: response.chunk.length]
+            )
+        return
     first_error: Exception | None = None
     with futures.ThreadPoolExecutor(max_workers=len(prepared)) as executor:
         pending = [
@@ -973,10 +1043,15 @@ def _transfer_prepared_chunk(
 
 
 def _register_target_buffers(
-    nixl_manager: NixlTransferManager,
+    nixl_manager: NixlTransferManager | HixlHostPool,
     buffer_size: int,
     buffer_count: int,
 ) -> list[_TargetBufferSlot]:
+    if isinstance(nixl_manager, HixlHostPool):
+        return [
+            _TargetBufferSlot(buf, None)
+            for buf in nixl_manager.allocate(buffer_size, buffer_count)
+        ]
     slots: list[_TargetBufferSlot] = []
     try:
         for _ in range(buffer_count):
@@ -990,9 +1065,12 @@ def _register_target_buffers(
 
 
 def _close_target_buffers(
-    nixl_manager: NixlTransferManager,
+    nixl_manager: NixlTransferManager | HixlHostPool,
     slots: list[_TargetBufferSlot],
 ) -> None:
+    if isinstance(nixl_manager, HixlHostPool):
+        nixl_manager.close()
+        return
     for slot in slots:
         if slot.registered is None:
             continue

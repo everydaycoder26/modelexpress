@@ -148,7 +148,7 @@ ModelExpress/
 │       ├── metadata/                   # Metadata clients, publishing, heartbeat, worker manifest service
 │       │   ├── __init__.py
 │       │   ├── artifact_lifecycle.py   # Engine-agnostic cache-artifact lifecycle
-│       │   ├── artifact_transfer.py    # Tar/NIXL artifact transfer primitives
+│       │   ├── artifact_transfer.py    # File-backed artifact transfers
 │       │   ├── publish.py              # Source identity + metadata publication
 │       │   ├── publisher.py            # Source publication and heartbeat signaling
 │       │   ├── worker_server.py        # WorkerGrpcServer (P2P tensor/artifact manifests)
@@ -383,10 +383,10 @@ for ID compatibility.
 | `GetTensorManifest` | `GetTensorManifestRequest` | `GetTensorManifestResponse` | Fetch tensor descriptors directly from a source worker |
 | `GetArtifactManifestHeader` | `GetArtifactManifestHeaderRequest` | `GetArtifactManifestHeaderResponse` | Fetch artifact identity, counts, file table, and worker endpoints |
 | `GetArtifactManifestChunks` | `GetArtifactManifestChunksRequest` | `GetArtifactManifestChunksResponse` | Fetch artifact chunk metadata pages by `chunk_index` |
-| `PrepareArtifactChunk` | `PrepareArtifactChunkRequest` | `PrepareArtifactChunkResponse` | Read one artifact range into source registered DRAM and return a NIXL descriptor lease |
+| `PrepareArtifactChunk` | `PrepareArtifactChunkRequest` | `PrepareArtifactChunkResponse` | Read one artifact range into source registered DRAM and return a host buffer lease |
 | `ReleaseArtifactChunk` | `ReleaseArtifactChunkRequest` | `ReleaseArtifactChunkResponse` | Release a prepared artifact chunk lease |
 
-Per-worker gRPC service started when `MX_P2P_METADATA=1`, or unconditionally when using a decentralized metadata backend (the backend's client sets `REQUIRES_P2P_METADATA = True` and the env var is ignored). Targets call this instead of fetching tensor descriptors or artifact manifest metadata from the central server. `GetTensorManifestResponse` carries the source worker's runtime `accelerator` value so decentralized targets can apply the same compatibility filter as central metadata mode. RL generator lease behavior is documented in the [refit architecture](rl/ARCHITECTURE.md#refit-service-and-version-model). Ordinary inference loading continues to use `GetTensorManifest` without the RL mutation fence. Artifact byte transfer still uses NIXL; `PrepareArtifactChunk` only exposes a source-side registered DRAM range for one sealed artifact chunk. Tensor RPCs require `mx_source_id` and validate the selected runtime `worker_id` when present to catch stale discovery records whose endpoint has been reused by a new process.
+Per-worker gRPC service started when `MX_P2P_METADATA=1`, or unconditionally when using a decentralized metadata backend (the backend's client sets `REQUIRES_P2P_METADATA = True` and the env var is ignored). Targets call this instead of fetching tensor descriptors or artifact manifest metadata from the central server. `GetTensorManifestResponse` carries the source worker's runtime `accelerator` value so decentralized targets can apply the same compatibility filter as central metadata mode. RL generator lease behavior is documented in the [refit architecture](rl/ARCHITECTURE.md#refit-service-and-version-model). Ordinary inference loading continues to use `GetTensorManifest` without the RL mutation fence. P2P artifact bytes move over NIXL or HIXL. `PrepareArtifactChunk` only exposes a source-side registered DRAM range for one sealed artifact chunk. Tensor RPCs require `mx_source_id` and validate the selected runtime `worker_id` when present to catch stale discovery records whose endpoint has been reused by a new process.
 
 See [`metadata.md`](metadata.md) for the full metadata architecture including storage schemas and coordination protocol.
 
@@ -520,7 +520,7 @@ See [`metadata.md`](metadata.md) for the full storage layout and schemas.
 
 ### k8s-service Metadata Backend
 
-The decentralized `k8s-service` backend lives in the Python client as `MxK8sServiceClient` (duck-typed to `MxClientBase`). Clients open a direct gRPC channel to a Kubernetes Service DNS name and call `GetTensorManifest`; kube-proxy load-balances across ready backends; `mx_source_id` is computed client-side (Python `compute_mx_source_id` matches the Rust implementation via pinned cross-check tests) and validated on every response. This backend currently serves tensor manifests only; file-backed artifact discovery requires a central-coordinator backend (`redis` or `kubernetes`) until `k8s-service` grows an artifact-source discovery path.
+The decentralized `k8s-service` backend lives in the Python client as `MxK8sServiceClient` (duck-typed to `MxClientBase`). Clients open a direct gRPC channel to a Kubernetes Service DNS name and call `GetTensorManifest`; kube-proxy load-balances across ready backends; `mx_source_id` is computed client-side (Python `compute_mx_source_id` matches the Rust implementation via pinned cross-check tests) and validated on every response. HIXL targets request the matching artifact manifest directly from rank 0. NIXL artifact discovery requires a central coordinator.
 
 **Pattern encoding:** `MX_K8S_SERVICE_PATTERN` supports two shapes:
 
@@ -698,7 +698,7 @@ the weights once per worker. It verifies the complete tensor catalog, data
 types, memory types, physical byte lengths and storage layouts before issuing
 batched synchronous READs for the tensor ranges. It synchronizes the NPU and
 disconnects the peer before releasing the manifest lease. The loaded replica
-can then publish its own weights. HIXL handles main model weights only.
+can then publish its own weights. The HIXL weight loader handles only the main model.
 
 NIXL registers NPU HBM by address, physical byte count and logical device
 ordinal. Both transports use the logical bytes of dense ND tensors, including
@@ -711,6 +711,20 @@ metadata records preserve the optional field and accept older records without
 it. A legacy manifest missing a required NPU layout cannot supply that tensor.
 See the [Ascend deployment notes](DEPLOYMENT.md#ascend-npu-workers) for the
 plugin contract and the hardware test.
+
+#### Ascend compiler artifacts
+
+An opt-in HIXL transport reuses artifact manifests, chunk leases, CRC32C,
+and worker gRPC. Each published cache and fetch has its own HIXL engine
+and pre-registered CANN host buffer pool. The prepare RPC returns the
+engine endpoint in `source_metadata`. The target reads batches into host
+memory before model initialization, avoiding changes to the HBM weight
+registration. Local rank 0 publishes after readiness and cache stabilization.
+
+The compatibility ID incorporates the weight identity, SoC, CANN, Python ABI,
+torch-npu, compiler versions, absolute cache roots and vLLM compilation
+configuration. Workers skip incomplete fingerprints. See the
+[deployment guide](DEPLOYMENT.md#ascend-compilation-caches-over-hixl).
 
 ### MxClient
 
